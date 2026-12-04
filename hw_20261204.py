@@ -55,7 +55,7 @@ def div_node(state: CalcState):
 
 
 def make_worker(func):
-    """把一个运算函数包装成一个独立的子图（test5 的子图写法）。"""
+    """把一个运算函数包装成一个独立的子图。"""
     g = StateGraph(CalcState)
     g.add_node("calc", func)
     g.add_edge(START, "calc")
@@ -77,9 +77,9 @@ WORKERS = {
 master = StateGraph(CalcState)
 
 for op, (name, sub_graph) in WORKERS.items():
-    master.add_node(name, sub_graph)          # 子图直接当节点（test5）
+    master.add_node(name, sub_graph)
 
-# 条件边：路由函数返回节点名（test6 / test9 的写法）
+# 条件边：路由函数返回节点名
 master.add_conditional_edges(
     START,
     lambda state: WORKERS[state["op"]][0],
@@ -112,17 +112,17 @@ def calculator(a: float, b: float, op: str) -> str:
     return f"{out['log'][-1]} -> 结果: {out['answer']}"
 
 
-# 5.3 工具列表（test9 的写法）
+# 5.3 工具列表
 tool_list = [calculator]
 
-# 5.4 提示词（ChatPromptTemplate + MessagesPlaceholder，和 test9 一致）
+# 5.4 提示词
 agent_prompt = ChatPromptTemplate.from_messages([
     ("system", "你是一个算术助手：需要计算时调用 calculator 工具，"
                "参数 a=左操作数，b=右操作数，op 取 + - * /。"),
     MessagesPlaceholder(variable_name="messages"),
 ])
 
-# 5.5 test9 的模型绑定方式：模型绑工具 + 工具节点 + 条件边循环
+# 5.5 模型绑工具 + 工具节点 + 条件边循环
 model_with_tools = llm.bind_tools(tool_list)
 tool_node = ToolNode(tools=tool_list)
 
@@ -158,46 +158,12 @@ def ask(question: str, thread_id: str = "calc"):
         print(out["messages"][-1].content)
         return True
     except Exception as e:
-        print("[提示] 大模型不可用，改用本地解析：", type(e).__name__)
+        print("[提示] 大模型不可用：", type(e).__name__)
         return None
-
-
-def run(a: float, op: str, b: float):
-    if op not in WORKERS:
-        print("只支持 + - * /")
-        return
-    out = graph.invoke({"a": a, "b": b, "op": op})
-    print(out["log"][-1], " -> 结果:", out["answer"])
-
-
-def parse_and_run(text: str):
-    """把 "3 + 5" / "3 加 5" 解析成 (3, '+', 5)。"""
-    t = (text.replace("＋", "+").replace("－", "-")
-             .replace("×", "*").replace("÷", "/")
-             .replace("除以", " / ").replace("加", " + ")
-             .replace("减", " - ").replace("乘", " * ").replace("除", " / "))
-    parts = t.split()
-    if len(parts) != 3:
-        print("格式：数字 运算符 数字，例如 3 + 5")
-        return
-    try:
-        a, op, b = float(parts[0]), parts[1], float(parts[2])
-    except ValueError:
-        print("看不懂这个表达式，试试：3 + 5")
-        return
-    run(a, op, b)
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        text = " ".join(sys.argv[1:])
-        if text.lower().startswith("ask "):          # 强制走大模型
-            if ask(text[4:].strip()) is None:
-                print("（大模型没连上，可先用本地格式：3 + 5）")
-        elif any(ch in text for ch in "+-*/×÷加减乘除"):
-            parse_and_run(text)                      # 本地解析（不走大模型）
-        elif ask(text) is None:
-            parse_and_run(text)                      # 大模型不可用时再兜底
+        ask(" ".join(sys.argv[1:]))
     else:
-        for a, op, b in [(3, "+", 5), (10, "-", 4), (6, "*", 7), (8, "/", 2), (5, "/", 0)]:
-            run(a, op, b)
+        ask("3 + 5")
