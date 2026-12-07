@@ -1,10 +1,12 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
-流程（对应流程图）：
+图书馆图书管理
+
+流程：
     用户问题
       → 意图/权限校验
       → Schema 检索
-      → SQL 生成
+      → SQL 生成        ← 由 ChatOllama 大模型生成，失败则用模板兜底
       → 多层 SQL 校验 ──失败──► 回到 SQL 生成（最多重试 2 次）
       → EXPLAIN + 执行
       → 结果校验 ──空/异常──► 自然语言回答
@@ -13,6 +15,7 @@
 
 """
 
+import re
 import sqlite3
 import sys
 from operator import add
@@ -20,37 +23,60 @@ from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-MAX_RETRY = 2          # SQL 生成最多重试次数
+from langchain_ollama import ChatOllama
+from langchain_core.prompts import ChatPromptTemplate
 
-SCHEMA_TEXT = """表 products（商品表）
+MAX_RETRY = 2
+
+model = ChatOllama(
+    model="qwen3.5:9b",
+    base_url="http://192.168.1.105:11434",
+    client_kwargs={"timeout": 30},   # 防止服务器不通时一直等
+)
+
+SCHEMA_TEXT = """表 books（图书馆藏书表）
 字段：
-  id       INTEGER  商品编号
-  name     TEXT     商品名称
-  category TEXT     分类（饮料 / 零食 / 日用品）
-  price    REAL     单价（元）
-  stock    INTEGER  库存数量"""
+  id        INTEGER  图书编号
+  title     TEXT     书名
+  author    TEXT     作者
+  category  TEXT     分类（文学 / 科技 / 历史 / 科幻）
+  total     INTEGER  馆藏总数
+  available INTEGER  当前可借数量
+  price     REAL     定价（元）"""
+
+SQL_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", "你是 SQLite 的 SQL 生成器。根据下面的表结构，把用户问题转成一条 SELECT 语句。\n"
+               "要求：只查询 books 表；只用 SQLite 支持的语法；只输出 SQL 本身，不要解释，不要加代码块。\n\n"
+               "示例：\n"
+               "问题：价格最贵的书 → SELECT title, price FROM books ORDER BY price DESC LIMIT 3\n"
+               "问题：已经借完的书 → SELECT title FROM books WHERE available = 0\n\n"
+               "{schema}"),
+    ("human", "{question}"),
+])
 
 
 # =============================================================================
-# 一、演示数据库（内存 SQLite，启动时建表 + 插数据）
+# 二、演示数据库（内存 SQLite）
 # =============================================================================
 def build_db():
     conn = sqlite3.connect(":memory:", check_same_thread=False)
-    conn.execute("""CREATE TABLE products (
+    conn.execute("""CREATE TABLE books (
         id INTEGER PRIMARY KEY,
-        name TEXT,
+        title TEXT,
+        author TEXT,
         category TEXT,
-        price REAL,
-        stock INTEGER)""")
-    conn.executemany("INSERT INTO products VALUES (?,?,?,?,?)", [
-        (1, "无糖可乐", "饮料", 2.5, 120),
-        (2, "东方树叶", "饮料", 5.0, 60),
-        (3, "乐事原味薯片", "零食", 2.8, 45),
-        (4, "奥利奥饼干", "零食", 4.9, 30),
-        (5, "百事可乐", "饮料", 1.8, 8),
-        (6, "抽纸", "日用品", 12.0, 25),
-        (7, "农夫山泉", "饮料", 1.2, 3),
-        (8, "雪碧", "饮料", 2.5, 15),
+        total INTEGER,
+        available INTEGER,
+        price REAL)""")
+    conn.executemany("INSERT INTO books VALUES (?,?,?,?,?,?,?)", [
+        (1, "三体", "刘慈欣", "科幻", 5, 2, 45.0),
+        (2, "活着", "余华", "文学", 3, 1, 28.0),
+        (3, "百年孤独", "马尔克斯", "文学", 2, 2, 39.5),
+        (4, "Python编程", "李刚", "科技", 4, 3, 59.0),
+        (5, "明朝那些事儿", "当年明月", "历史", 6, 0, 32.0),
+        (6, "解忧杂货店", "东野圭吾", "文学", 3, 3, 25.0),
+        (7, "算法导论", "科曼", "科技", 2, 1, 88.0),
+        (8, "人类简史", "赫拉利", "历史", 3, 2, 42.0),
     ])
     conn.commit()
     return conn
@@ -60,30 +86,30 @@ DB = build_db()
 
 
 # =============================================================================
-# 二、状态
+# 三、状态
 # =============================================================================
 class SQLState(TypedDict, total=False):
-    question: str            # 用户问题
-    allowed: bool            # 意图/权限是否通过
-    schema: str              # 检索到的表结构
-    sql: str                 # 生成的 SQL
-    valid: bool              # SQL 校验是否通过
-    error: str               # 执行错误
-    rows: Any                # 查询结果（列名 + 数据）
-    answer: str              # 自然语言回答
-    attempts: int            # 已重试次数
+    question: str
+    allowed: bool
+    schema: str
+    sql: str
+    valid: bool
+    error: str
+    rows: Any
+    answer: str
+    attempts: int
     log: Annotated[list[str], add]
 
 
 # =============================================================================
-# 三、各节点
+# 四、节点
 # =============================================================================
 BAD_WORDS = ("删", "清空", "修改", "插入", "改掉",
              "drop", "delete", "update", "insert", "alter")
 
 
 def intent_check(state: SQLState):
-    """意图/权限校验：只允许查询，拒绝增删改。"""
+    """意图/权限校验：只允许查询。"""
     q = state["question"].lower()
     if any(w in q for w in BAD_WORDS):
         return {"allowed": False, "log": ["[意图校验] 拒绝：只允许 SELECT 查询"]}
@@ -91,51 +117,80 @@ def intent_check(state: SQLState):
 
 
 def schema_search(state: SQLState):
-    """Schema 检索：这里直接返回固定表结构（真实项目可查元数据表）。"""
-    return {"schema": SCHEMA_TEXT, "log": ["[Schema] 已找到 products 表"]}
+    """Schema 检索：返回 books 表结构。"""
+    return {"schema": SCHEMA_TEXT, "log": ["[Schema] 已找到 books 表"]}
+
+
+def clean_sql(text: str) -> str:
+    """从模型输出里提取 SQL：去掉代码块、取第一句 SELECT。"""
+    text = text.strip()
+    text = re.sub(r"```(?:sql)?", "", text, flags=re.I).replace("```", "")
+    m = re.search(r"select\b.*", text, flags=re.I | re.S)
+    if not m:
+        return ""
+    sql = m.group(0).strip()
+    return sql.split(";")[0].strip()
 
 
 def pick_sql(question: str) -> str:
-    """简易“SQL 生成”：按关键词套模板（真实项目这里换成大模型）。"""
+    """模板兜底：大模型不可用，或生成的 SQL 没通过校验时使用。"""
     q = question
-    if any(w in q for w in ("多少", "几个", "数量", "总数")):
-        return "SELECT COUNT(*) AS 商品数量 FROM products"
     if any(w in q for w in ("最贵", "价格最高", "最贵的")):
-        return "SELECT name, price FROM products ORDER BY price DESC LIMIT 3"
-    if any(w in q for w in ("库存不足", "缺货", "快没了", "库存少")):
-        return "SELECT name, stock FROM products WHERE stock < 10 ORDER BY stock"
-    if "饮料" in q:
-        return "SELECT name, price FROM products WHERE category = '饮料'"
-    if "零食" in q:
-        return "SELECT name, price FROM products WHERE category = '零食'"
-    if "日用品" in q:
-        return "SELECT name, price FROM products WHERE category = '日用品'"
-    return "SELECT id, name, category, price, stock FROM products LIMIT 10"
+        return "SELECT title, price FROM books ORDER BY price DESC LIMIT 3"
+    if any(w in q for w in ("多少", "几本", "数量", "总数")):
+        return "SELECT COUNT(*) AS 图书数量 FROM books"
+    if any(w in q for w in ("借完", "借光", "没有库存")):
+        return "SELECT title FROM books WHERE available = 0"
+    if any(w in q for w in ("可借", "不足")):
+        return "SELECT title, available FROM books WHERE available <= 1 ORDER BY available"
+    for cat in ("文学", "科技", "历史", "科幻"):
+        if cat in q:
+            return f"SELECT title, author, price FROM books WHERE category = '{cat}'"
+    for author in ("刘慈欣", "余华", "东野圭吾", "科曼", "赫拉利", "李刚"):
+        if author in q:
+            return f"SELECT title, category, price FROM books WHERE author = '{author}'"
+    return "SELECT id, title, author, category, available, price FROM books LIMIT 10"
 
 
 def generate_sql(state: SQLState):
-    """SQL 生成：第一次按问题生成，重试时退化为安全的兜底查询。"""
+    """SQL 生成：第一次让大模型写；重试或失败时用模板。"""
     attempts = state.get("attempts", 0)
-    sql = pick_sql(state["question"]) if attempts == 0 else \
-        "SELECT name, price, stock FROM products LIMIT 5"
-    return {"sql": sql, "attempts": attempts + 1, "log": [f"[SQL生成] {sql}"]}
+    sql, source = "", ""
+
+    if attempts == 0:
+        try:
+            resp = (SQL_PROMPT | model).invoke({
+                "schema": state["schema"],
+                "question": state["question"],
+            })
+            sql = clean_sql(resp.content)
+            source = "大模型"
+        except Exception as e:
+            source = f"大模型不可用({type(e).__name__})"
+
+    if not sql:
+        sql = pick_sql(state["question"])
+        source = source or "模板"
+
+    return {"sql": sql, "attempts": attempts + 1,
+            "log": [f"[SQL生成/{source}] {sql}"]}
 
 
 def validate_sql(state: SQLState):
-    """多层 SQL 校验：语法/权限/表名/limit。"""
+    """多层校验：只读、只查 books、自动补 LIMIT。"""
     sql = state["sql"].strip().rstrip(";")
     low = sql.lower()
     errors = []
 
     if not low.startswith("select"):
         errors.append("只允许 SELECT")
-    for w in ("drop", "delete", "update", "insert", "alter", ";", "--"):
+    for w in ("drop", "delete", "update", "insert", "alter", "--"):
         if w in low:
             errors.append(f"包含非法关键字 {w}")
-    if "from products" not in low:
-        errors.append("只允许查询 products 表")
+    if "from books" not in low:
+        errors.append("只允许查询 books 表")
     if "limit" not in low:
-        sql += " LIMIT 20"          # 自动补 limit，防止全表扫
+        sql += " LIMIT 20"
 
     return {
         "sql": sql,
@@ -160,7 +215,7 @@ def explain_and_execute(state: SQLState):
 
 
 def check_result(state: SQLState):
-    """结果校验：执行失败 / 空结果 / 正常。"""
+    """结果校验：错误 / 空 / 正常。"""
     if state.get("error"):
         return {"log": ["[结果校验] 执行出错"]}
     if not state["rows"]["data"]:
@@ -174,8 +229,7 @@ def natural_answer(state: SQLState):
         return {"answer": "抱歉，只支持查询（SELECT），不能执行增删改。",
                 "log": ["[回答] 拒绝非查询请求"]}
     if state.get("error"):
-        return {"answer": f"查询失败了：{state['error']}",
-                "log": ["[回答] 报告错误"]}
+        return {"answer": f"查询失败了：{state['error']}", "log": ["[回答] 报告错误"]}
 
     rows = state.get("rows") or {"cols": [], "data": []}
     if not rows["data"]:
@@ -189,7 +243,7 @@ def natural_answer(state: SQLState):
 
 
 # =============================================================================
-# 四、路由（条件边）
+# 五、路由
 # =============================================================================
 def after_intent(state: SQLState):
     return "schema_search" if state.get("allowed") else "natural_answer"
@@ -208,10 +262,9 @@ def after_check(state: SQLState):
 
 
 # =============================================================================
-# 五、搭图
+# 六、搭图
 # =============================================================================
 builder = StateGraph(SQLState)
-
 builder.add_node("intent_check", intent_check)
 builder.add_node("schema_search", schema_search)
 builder.add_node("generate_sql", generate_sql)
@@ -234,7 +287,7 @@ graph = builder.compile()
 
 
 # =============================================================================
-# 六、运行
+# 七、运行
 # =============================================================================
 def ask(question: str):
     out = graph.invoke({"question": question, "attempts": 0})
@@ -250,11 +303,12 @@ if __name__ == "__main__":
         ask(" ".join(sys.argv[1:]))
     else:
         for q in [
-            "一共有多少商品？",
-            "最贵的三个商品是什么？",
-            "饮料都有哪些？",
-            "库存不足的商品有哪些？",
-            "把所有商品删掉",
-            "随便列一些商品",
+            "图书馆一共有多少本书？",
+            "价格最贵的书是哪几本？",
+            "科幻类的书有哪些？",
+            "已经借完的书有哪些？",
+            "刘慈欣的书有哪些？",
+            "把所有书删掉",
         ]:
             ask(q)
+
